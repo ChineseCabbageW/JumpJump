@@ -19,70 +19,108 @@ jobs:
         with:
           arch: x64
 
-      - name: Download and extract EasyX SDK
+      - name: Download and extract EasyX SDK (2022+ with ExMessage)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $candidateUrls = @()
+          $scraped = @()
 
-          # 1. 动态解析 EasyX 官网最新安装包链接
-          foreach ($pageUrl in @('https://easyx.cn/download', 'https://easyx.cn')) {
+          # 1. 从 EasyX 官网抓取所有 EasyX_*.exe 链接并按日期降序排列（确保新版优先）
+          foreach ($pageUrl in @('https://easyx.cn', 'https://easyx.cn/download')) {
             try {
               $resp = Invoke-WebRequest -Uri $pageUrl -UseBasicParsing -TimeoutSec 20
-              $found = [regex]::Matches($resp.Content, '(https?://[^\s"''<>]*EasyX_[^\s"''<>]+\.exe|/download/EasyX_[^\s"''<>]+\.exe)')
+              $found = [regex]::Matches($resp.Content, '(https?://[^\s"''<>]*EasyX_[^\s"''<>]*\.exe|/[A-Za-z0-9_./-]*EasyX_[^\s"''<>]*\.exe)')
               foreach ($m in $found) {
                 $u = $m.Value
                 if ($u.StartsWith('/')) { $u = "https://easyx.cn$u" }
-                if ($candidateUrls -notcontains $u) { $candidateUrls += $u }
+                if ($scraped -notcontains $u) { $scraped += $u }
               }
             } catch {
               Write-Host "Warn: failed to fetch $pageUrl : $_"
             }
           }
 
-          # 2. 兜底已知官方稳定版本链接
-          $candidateUrls += @(
-            'https://easyx.cn/download/EasyX_20240601.exe',
-            'https://easyx.cn/download/EasyX_20220901.exe'
-          )
+          # 按文件名中的 8 位日期倒序排，优先最新年份版本
+          $scrapedSorted = $scraped | Sort-Object -Descending {
+            if ($_ -match 'EasyX_(\d{8})') { [int]$Matches[1] } else { 0 }
+          }
 
-          $downloaded = $false
+          # 2. 合并候选列表：先尝试官网最新抓取，再尝试已知支持 ExMessage/EX_MOUSE 的官方版本
+          $candidateUrls = @()
+          foreach ($u in $scrapedSorted) {
+            if ($candidateUrls -notcontains $u) { $candidateUrls += $u }
+          }
+          foreach ($u in @(
+            'https://easyx.cn/download/EasyX_20240601.exe',
+            'https://easyx.cn/download/EasyX_20220901.exe',
+            'https://easyx.cn/download/EasyX_20220610.exe'
+          )) {
+            if ($candidateUrls -notcontains $u) { $candidateUrls += $u }
+          }
+
+          Write-Host "Candidate EasyX URLs:"
+          $candidateUrls | ForEach-Object { Write-Host "  - $_" }
+
+          $incDir = $null
+          $libDir = $null
+
           foreach ($url in $candidateUrls) {
             Write-Host "Trying EasyX download: $url"
+            if (Test-Path 'easyx_installer.exe') { Remove-Item -Force 'easyx_installer.exe' }
+            if (Test-Path 'easyx_sdk') { Remove-Item -Recurse -Force 'easyx_sdk' }
+
             try {
               Invoke-WebRequest -Uri $url -OutFile 'easyx_installer.exe' -UseBasicParsing -TimeoutSec 60
-              if ((Test-Path 'easyx_installer.exe') -and ((Get-Item 'easyx_installer.exe').Length -gt 100000)) {
-                $downloaded = $true
-                Write-Host "Downloaded EasyX successfully from $url"
-                break
+              if (-not (Test-Path 'easyx_installer.exe') -or (Get-Item 'easyx_installer.exe').Length -lt 100000) {
+                Write-Host "  Skipped: file too small"
+                continue
               }
+
+              7z x easyx_installer.exe -oeasyx_sdk -y | Out-Null
+
+              # 查找包含 ExMessage 与 EX_MOUSE 的新版 easyx.h
+              $easyxHeaders = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'easyx.h'
+              $validHdr = $null
+              foreach ($h in $easyxHeaders) {
+                $hasExMsg = Select-String -Path $h.FullName -Pattern 'ExMessage' -Quiet
+                $hasPeek = Select-String -Path $h.FullName -Pattern 'peekmessage' -Quiet
+                $hasExMouse = Select-String -Path $h.FullName -Pattern 'EX_MOUSE' -Quiet
+                if ($hasExMsg -and $hasPeek -and $hasExMouse) {
+                  $validHdr = $h
+                  break
+                }
+              }
+
+              if (-not $validHdr) {
+                Write-Host "  Skipped: extracted easyx.h is too old (missing ExMessage / EX_MOUSE)"
+                continue
+              }
+
+              $libs = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'EasyXa.lib'
+              $lib64 = $libs | Where-Object { $_.FullName -match 'VC20(15|17|19|22|26).*x64' } | Select-Object -First 1
+              if (-not $lib64) {
+                $lib64 = $libs | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+              }
+              if (-not $lib64) {
+                Write-Host "  Skipped: x64 EasyXa.lib not found"
+                continue
+              }
+
+              $incDir = $validHdr.Directory.FullName
+              $libDir = $lib64.Directory.FullName
+              Write-Host "Selected EasyX from: $url"
+              Write-Host "  EASYX_INC=$incDir"
+              Write-Host "  EASYX_LIB=$libDir"
+              break
             } catch {
-              Write-Host "Failed from $url : $_"
+              Write-Host "  Failed from $url : $_"
             }
           }
 
-          if (-not $downloaded) {
-            throw "Unable to download EasyX installer from any candidate URL."
+          if (-not $incDir -or -not $libDir) {
+            throw "Unable to obtain a modern EasyX SDK (2022+ with ExMessage & EX_MOUSE)."
           }
 
-          # 3. EasyX 安装包本身是 7z 自解压包，使用预装 7z 静默提取头文件与静态库
-          7z x easyx_installer.exe -oeasyx_sdk -y | Out-Null
-
-          $hdr = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'graphics.h' | Select-Object -First 1
-          if (-not $hdr) { throw "graphics.h not found after extracting EasyX." }
-          $incDir = $hdr.Directory.FullName
-
-          # 优先选择 VC2015+ 对应的 x64 多字节库 EasyXa.lib
-          $libs = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'EasyXa.lib'
-          $lib64 = $libs | Where-Object { $_.FullName -match 'VC20(15|17|19|22).*x64' } | Select-Object -First 1
-          if (-not $lib64) {
-            $lib64 = $libs | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-          }
-          if (-not $lib64) { throw "x64 EasyXa.lib not found after extracting EasyX." }
-          $libDir = $lib64.Directory.FullName
-
-          Write-Host "EASYX_INC=$incDir"
-          Write-Host "EASYX_LIB=$libDir"
           "EASYX_INC=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "EASYX_LIB=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -93,7 +131,7 @@ jobs:
           mkdir obj
           echo Building JumpJump.exe with static CRT (/MT)...
           cl.exe /nologo /O2 /MT /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /D_MBCS ^
-            /source-charset:utf-8 /execution-charset:.936 ^
+            /source-charset:.936 /execution-charset:.936 ^
             /Fo:obj\ /I"." /I"%EASYX_INC%" ^
             audio.cpp block_list.cpp main.cpp physics.cpp render.cpp storage.cpp ui.cpp ^
             /Fe:"dist\JumpJump.exe" ^
@@ -104,7 +142,7 @@ jobs:
             echo Static /MT link failed, retrying with /MD...
             del /q obj\*.obj 2>nul
             cl.exe /nologo /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /D_MBCS ^
-              /source-charset:utf-8 /execution-charset:.936 ^
+              /source-charset:.936 /execution-charset:.936 ^
               /Fo:obj\ /I"." /I"%EASYX_INC%" ^
               audio.cpp block_list.cpp main.cpp physics.cpp render.cpp storage.cpp ui.cpp ^
               /Fe:"dist\JumpJump.exe" ^
