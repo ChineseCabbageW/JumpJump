@@ -1,0 +1,124 @@
+name: Build JumpJump Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    name: Build JumpJump.exe (MSVC x64 + EasyX)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download and extract EasyX SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidateUrls = @()
+
+          # 1. 动态解析 EasyX 官网最新安装包链接
+          foreach ($pageUrl in @('https://easyx.cn/download', 'https://easyx.cn')) {
+            try {
+              $resp = Invoke-WebRequest -Uri $pageUrl -UseBasicParsing -TimeoutSec 20
+              $found = [regex]::Matches($resp.Content, '(https?://[^\s"''<>]*EasyX_[^\s"''<>]+\.exe|/download/EasyX_[^\s"''<>]+\.exe)')
+              foreach ($m in $found) {
+                $u = $m.Value
+                if ($u.StartsWith('/')) { $u = "https://easyx.cn$u" }
+                if ($candidateUrls -notcontains $u) { $candidateUrls += $u }
+              }
+            } catch {
+              Write-Host "Warn: failed to fetch $pageUrl : $_"
+            }
+          }
+
+          # 2. 兜底已知官方稳定版本链接
+          $candidateUrls += @(
+            'https://easyx.cn/download/EasyX_20240601.exe',
+            'https://easyx.cn/download/EasyX_20220901.exe'
+          )
+
+          $downloaded = $false
+          foreach ($url in $candidateUrls) {
+            Write-Host "Trying EasyX download: $url"
+            try {
+              Invoke-WebRequest -Uri $url -OutFile 'easyx_installer.exe' -UseBasicParsing -TimeoutSec 60
+              if ((Test-Path 'easyx_installer.exe') -and ((Get-Item 'easyx_installer.exe').Length -gt 100000)) {
+                $downloaded = $true
+                Write-Host "Downloaded EasyX successfully from $url"
+                break
+              }
+            } catch {
+              Write-Host "Failed from $url : $_"
+            }
+          }
+
+          if (-not $downloaded) {
+            throw "Unable to download EasyX installer from any candidate URL."
+          }
+
+          # 3. EasyX 安装包本身是 7z 自解压包，使用预装 7z 静默提取头文件与静态库
+          7z x easyx_installer.exe -oeasyx_sdk -y | Out-Null
+
+          $hdr = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'graphics.h' | Select-Object -First 1
+          if (-not $hdr) { throw "graphics.h not found after extracting EasyX." }
+          $incDir = $hdr.Directory.FullName
+
+          # 优先选择 VC2015+ 对应的 x64 多字节库 EasyXa.lib
+          $libs = Get-ChildItem -Path 'easyx_sdk' -Recurse -Filter 'EasyXa.lib'
+          $lib64 = $libs | Where-Object { $_.FullName -match 'VC20(15|17|19|22).*x64' } | Select-Object -First 1
+          if (-not $lib64) {
+            $lib64 = $libs | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          }
+          if (-not $lib64) { throw "x64 EasyXa.lib not found after extracting EasyX." }
+          $libDir = $lib64.Directory.FullName
+
+          Write-Host "EASYX_INC=$incDir"
+          Write-Host "EASYX_LIB=$libDir"
+          "EASYX_INC=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EASYX_LIB=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Compile JumpJump.exe (MBCS / GBK execution charset)
+        shell: cmd
+        run: |
+          mkdir dist
+          mkdir obj
+          echo Building JumpJump.exe with static CRT (/MT)...
+          cl.exe /nologo /O2 /MT /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /D_MBCS ^
+            /source-charset:utf-8 /execution-charset:.936 ^
+            /Fo:obj\ /I"." /I"%EASYX_INC%" ^
+            audio.cpp block_list.cpp main.cpp physics.cpp render.cpp storage.cpp ui.cpp ^
+            /Fe:"dist\JumpJump.exe" ^
+            /link /LIBPATH:"%EASYX_LIB%" EasyXa.lib ^
+            user32.lib gdi32.lib winmm.lib ole32.lib gdiplus.lib msimg32.lib comdlg32.lib advapi32.lib shell32.lib ^
+            /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
+          if errorlevel 1 (
+            echo Static /MT link failed, retrying with /MD...
+            del /q obj\*.obj 2>nul
+            cl.exe /nologo /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /D_MBCS ^
+              /source-charset:utf-8 /execution-charset:.936 ^
+              /Fo:obj\ /I"." /I"%EASYX_INC%" ^
+              audio.cpp block_list.cpp main.cpp physics.cpp render.cpp storage.cpp ui.cpp ^
+              /Fe:"dist\JumpJump.exe" ^
+              /link /LIBPATH:"%EASYX_LIB%" EasyXa.lib ^
+              user32.lib gdi32.lib winmm.lib ole32.lib gdiplus.lib msimg32.lib comdlg32.lib advapi32.lib shell32.lib ^
+              /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
+          )
+          if not exist dist\JumpJump.exe exit /b 1
+          copy README.md dist\README.md >nul
+          dir dist
+
+      - name: Upload JumpJump.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JumpJump-Windows-x64
+          path: dist/
+          retention-days: 30

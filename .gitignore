@@ -1,0 +1,20 @@
+# 编译中间产物与本地运行数据
+*.obj
+*.pdb
+*.ilk
+*.exe
+obj/
+dist/
+x64/
+Debug/
+Release/
+.vs/
+easyx_sdk/
+
+# 游戏运行时生成的本地存档与排行榜
+rank.dat
+rank.csv
+save.dat
+
+# macOS 系统文件
+.DS_Store
